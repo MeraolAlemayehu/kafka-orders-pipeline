@@ -7,6 +7,7 @@ from config import (
     INVENTORY_REJECTED_TOPIC,
     INVENTORY_RESERVED_TOPIC,
     MAX_PAYMENT_AMOUNT,
+    ORDERS_RISK_SCORED_TOPIC,
     PAYMENTS_COMPLETED_TOPIC,
     PAYMENTS_FAILED_TOPIC,
 )
@@ -136,6 +137,21 @@ def validate_inventory_order(payload: Any) -> list[str]:
     return errors
 
 
+def validate_risk_order(payload: Any) -> list[str]:
+    """Validate the fields required by the ML risk-scoring service on `orders.validated`."""
+    errors = validate_inventory_order(payload)
+    if isinstance(payload, dict) and "__decode_error__" not in payload:
+        if not _is_positive_finite_number(payload.get("unit_price")):
+            errors.append(
+                f"unit_price must be a positive finite number, got {payload.get('unit_price')!r}"
+            )
+        if not _is_positive_finite_number(payload.get("total_amount")):
+            errors.append(
+                f"total_amount must be a positive finite number, got {payload.get('total_amount')!r}"
+            )
+    return errors
+
+
 def build_dlq_event(
     original_payload: Any,
     errors: list[str],
@@ -245,5 +261,13 @@ def format_notification(topic: str, event: Any) -> str:
         return (
             f"[STOCK REJECTED] order={order_id} customer={customer_id} "
             f"reason={event.get('reason', 'unknown')}"
+        )
+    if topic == ORDERS_RISK_SCORED_TOPIC:
+        level = str(event.get("risk_level", "unknown")).upper()
+        score = event.get("risk_score", 0.0)
+        anomaly = event.get("is_anomaly", False)
+        return (
+            f"[RISK {level:<6}]    order={order_id} customer={customer_id} "
+            f"score={score:.4f} anomaly={anomaly}"
         )
     return f"[{topic}] {event}"

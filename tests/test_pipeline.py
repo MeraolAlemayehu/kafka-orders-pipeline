@@ -6,13 +6,23 @@ from config import (
     INVENTORY_GROUP,
     INVENTORY_REJECTED_TOPIC,
     INVENTORY_RESERVED_TOPIC,
+    ORDERS_RISK_SCORED_TOPIC,
     PAYMENT_GROUP,
     PAYMENTS_COMPLETED_TOPIC,
     PAYMENTS_FAILED_TOPIC,
+    RISK_GROUP,
     deserialize_json_safe,
     serialize_json,
 )
 from producer import build_sample_orders
+from risk_model import (
+    FEATURE_NAMES,
+    extract_order_features,
+    load_or_train_risk_model,
+    save_risk_model,
+    score_order,
+    train_risk_model,
+)
 from schemas import (
     DEFAULT_INVENTORY,
     build_dlq_event,
@@ -22,6 +32,7 @@ from schemas import (
     validate_inventory_order,
     validate_order,
     validate_payment_order,
+    validate_risk_order,
 )
 from state_store import StateStore
 
@@ -310,6 +321,107 @@ class TestStateStore(unittest.TestCase):
             self.assertEqual(store.get_inventory()["sandwich"], 3)
             self.assertEqual(store.get_inventory()["tea"], 39)
             self.assertEqual(store.get_inventory()["muffin"], 10)
+
+
+class TestRiskModel(unittest.TestCase):
+    def test_feature_vector_length_and_deterministic_order(self) -> None:
+        order = {
+            "order_id": "ord-feat",
+            "customer_id": "c-1",
+            "item": "coffee",
+            "quantity": 2,
+            "unit_price": 4.5,
+            "total_amount": 9.0,
+            "created_at": "2026-01-01T10:00:00+00:00",
+        }
+        features = extract_order_features(order, customer_order_count=3)
+        self.assertEqual(len(features), len(FEATURE_NAMES))
+        self.assertEqual(features[0], 2.0)
+        self.assertEqual(features[6], 3.0)
+
+    def test_model_scores_normal_lower_risk_than_extreme_outlier(self) -> None:
+        model = train_risk_model()
+        normal = {
+            "order_id": "ord-norm",
+            "customer_id": "c-1",
+            "item": "coffee",
+            "quantity": 2,
+            "unit_price": 4.5,
+            "total_amount": 9.0,
+            "created_at": "2026-01-01T10:00:00+00:00",
+        }
+        outlier = {
+            "order_id": "ord-out",
+            "customer_id": "c-2",
+            "item": "sandwich",
+            "quantity": 12,
+            "unit_price": 9.5,
+            "total_amount": 114.0,
+            "created_at": "2026-01-01T03:00:00+00:00",
+        }
+        normal_scored = score_order(model, normal, customer_order_count=1)
+        outlier_scored = score_order(model, outlier, customer_order_count=0)
+
+        self.assertLess(normal_scored["risk_score"], outlier_scored["risk_score"])
+        self.assertTrue(outlier_scored["is_anomaly"])
+        self.assertEqual(outlier_scored["risk_level"], "high")
+        self.assertIn("[RISK ", format_notification(ORDERS_RISK_SCORED_TOPIC, outlier_scored))
+
+    def test_model_save_load_and_risk_store_idempotency(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_path = Path(tmpdir) / "risk.joblib"
+            model, loaded = load_or_train_risk_model(model_path)
+            self.assertFalse(loaded)
+            self.assertTrue(model_path.exists())
+
+            reloaded, loaded_again = load_or_train_risk_model(model_path)
+            self.assertTrue(loaded_again)
+            save_risk_model(reloaded, model_path)
+
+            order = {
+                "order_id": "ord-ml-1",
+                "customer_id": "c-ml",
+                "item": "tea",
+                "quantity": 1,
+                "unit_price": 3.5,
+                "total_amount": 3.5,
+                "created_at": "2026-01-01T11:00:00+00:00",
+            }
+            self.assertEqual(validate_risk_order(order), [])
+            self.assertTrue(validate_risk_order({"order_id": "x"}))
+
+            with StateStore(":memory:") as store:
+                topic, first_event, is_dup = store.process_risk_score(
+                    order,
+                    lambda o, count: score_order(reloaded, o, customer_order_count=count),
+                )
+                self.assertEqual(topic, ORDERS_RISK_SCORED_TOPIC)
+                self.assertFalse(is_dup)
+                self.assertEqual(first_event["customer_order_count"], 0)
+
+                # Replay before mark_published returns same event without incrementing count
+                _, retry_event, retry_dup = store.process_risk_score(
+                    order,
+                    lambda o, count: score_order(reloaded, o, customer_order_count=count),
+                )
+                self.assertFalse(retry_dup)
+                self.assertEqual(retry_event, first_event)
+
+                store.mark_published(RISK_GROUP, "ord-ml-1")
+                _, dup_event, final_dup = store.process_risk_score(
+                    order,
+                    lambda o, count: score_order(reloaded, o, customer_order_count=count),
+                )
+                self.assertTrue(final_dup)
+                self.assertEqual(dup_event, first_event)
+
+                # Next order for same customer sees incremented velocity count=1
+                next_order = {**order, "order_id": "ord-ml-2"}
+                _, second_event, _ = store.process_risk_score(
+                    next_order,
+                    lambda o, count: score_order(reloaded, o, customer_order_count=count),
+                )
+                self.assertEqual(second_event["customer_order_count"], 1)
 
 
 if __name__ == "__main__":

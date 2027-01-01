@@ -20,22 +20,27 @@ flowchart LR
     V -- "valid + enriched" --> OV[("orders.validated (3 partitions)")]
     OV --> PAY["payment_service.py"]
     OV --> INV["inventory_service.py"]
+    OV --> RISK["risk_service.py (IsolationForest)"]
     PAY -. "idempotency" .- DB[("SQLite state store\n(data/pipeline_state.db)")]
     INV -. "stock + idempotency" .- DB
+    RISK -. "velocity + idempotency" .- DB
     PAY -- "up to $100" --> PC[("payments.completed")]
     PAY -- "over $100" --> PF[("payments.failed")]
     INV -- "in stock" --> IR[("inventory.reserved")]
     INV -- "out of stock" --> IX[("inventory.rejected")]
+    RISK -- "risk score" --> RS[("orders.risk_scored")]
     PC --> N["notification_service.py"]
     PF --> N
     IR --> N
     IX --> N
+    RS --> N
 ```
 
 ## Key Kafka & Distributed Systems Patterns
 
 - **Keyed Partitioning** — Messages are keyed by `customer_id`, ensuring all events for the same customer preserve ordering on the same partition.
-- **Consumer Group Fan-Out** — `payment_service.py` and `inventory_service.py` consume `orders.validated` independently using separate consumer groups, processing payments and stock reservations in parallel.
+- **Consumer Group Fan-Out** — `payment_service.py`, `inventory_service.py`, and `risk_service.py` consume `orders.validated` independently using separate consumer groups, processing payments, stock reservations, and ML anomaly scoring in parallel.
+- **Real-Time ML Anomaly Scoring** — `risk_model.py` + `risk_service.py` run a `scikit-learn` `StandardScaler` + `IsolationForest` pipeline trained via `train_model.py` (or auto-trained on startup if missing), using per-customer order velocity from SQLite and publishing `risk_score` / `risk_level` / `is_anomaly` to `orders.risk_scored`.
 - **Manual Offset Commits (At-Least-Once Delivery)** — Transform and decision services set `enable_auto_commit=False` and commit offsets only after downstream writes succeed.
 - **Durable Consumer-Side Idempotency & Inventory State** — `payment_service.py` and `inventory_service.py` persist processed `order_id`s, outcome events, and stock levels in SQLite (`state_store.py`) using WAL mode and `BEGIN IMMEDIATE` transactions. Outcomes are written with `published=0` atomically alongside stock updates and marked `published=1` only after Kafka acknowledges the publish, preventing both double-decrements and dropped events across restarts.
 - **Dead-Letter Queue (DLQ) & Poison-Pill Handling** — A safe JSON deserializer captures malformed payloads instead of crashing consumers; invalid events (including `NaN`/`Infinity` prices and malformed records on `orders.validated`) are published to `orders.dlq` with validation errors plus source topic/partition/offset metadata.
@@ -49,13 +54,16 @@ flowchart LR
 | `docker-compose.yml` | Single-node Apache Kafka 4.1.1 broker in KRaft mode |
 | `config.py` | Topic specs, consumer groups, env-based settings, safe JSON codecs, logging, signal handling, and Kafka client builders |
 | `schemas.py` | Pure validation (including downstream order checks), `Decimal` pricing, DLQ, payment, inventory, and notification logic |
-| `state_store.py` | Zero-dependency SQLite store (WAL mode) for durable inventory stock and atomic idempotent outcome tracking |
-| `setup_topics.py` | Idempotently creates all 7 Kafka topics via `KafkaAdminClient` |
+| `state_store.py` | Zero-dependency SQLite store (WAL mode) for durable inventory stock, customer velocity, and atomic idempotent outcome tracking |
+| `risk_model.py` | `scikit-learn` (`StandardScaler` + `IsolationForest`) feature extraction, training, and anomaly scoring |
+| `train_model.py` | Offline CLI script to train and save the `IsolationForest` model artifact |
+| `setup_topics.py` | Idempotently creates all 8 Kafka topics via `KafkaAdminClient` |
 | `producer.py` | Publishes a sample batch triggering every branch of the pipeline |
 | `validator.py` | Validates and enriches `orders` → `orders.validated` or `orders.dlq` |
 | `payment_service.py` | Persists and approves/declines payments against `MAX_PAYMENT_AMOUNT` (default `$100.00`) |
 | `inventory_service.py` | Atomically reserves or rejects stock from the SQLite inventory catalog |
-| `notification_service.py` | Aggregates all 4 outcome topics into unified status updates |
+| `risk_service.py` | Scores validated orders in real time with the `IsolationForest` model → `orders.risk_scored` |
+| `notification_service.py` | Aggregates all 5 outcome topics into unified status updates |
 | `dlq_monitor.py` | Logs dead-lettered events and failure metadata from `orders.dlq` |
 | `consumer.py` | Lightweight raw inspector for the `orders` topic |
 | `tests/test_pipeline.py` | Unit tests covering validation, codecs, DLQ, payments, inventory, SQLite persistence/replay safety, and end-to-end sample outcomes |
@@ -72,6 +80,7 @@ flowchart LR
 | `payments.failed` | 1 | Declined payments |
 | `inventory.reserved` | 3 | Successfully reserved stock |
 | `inventory.rejected` | 1 | Out-of-stock rejections |
+| `orders.risk_scored` | 3 | Real-time ML anomaly/risk scores |
 
 ## Quickstart
 
@@ -88,7 +97,8 @@ Kafka listens on `localhost:9092`. Available environment overrides:
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | Kafka broker address |
-| `STATE_DB_PATH` | `data/pipeline_state.db` | SQLite file shared by payment & inventory services |
+| `STATE_DB_PATH` | `data/pipeline_state.db` | SQLite file shared by payment, inventory, and risk services |
+| `RISK_MODEL_PATH` | `models/order_risk_model.joblib` | Trained `scikit-learn` anomaly model artifact path |
 | `MAX_PAYMENT_AMOUNT` | `100.00` | Payment approval threshold (must be positive and finite) |
 | `LOG_LEVEL` | `INFO` | Console log level (`DEBUG`, `INFO`, `WARNING`, etc.) |
 
@@ -106,7 +116,15 @@ python -m pip install -r requirements.txt
 python setup_topics.py
 ```
 
-### 4. Start the pipeline services
+### 4. Train the ML risk model (optional)
+
+`risk_service.py` auto-trains and saves the model on first startup if missing, or you can pre-train it explicitly:
+
+```bash
+python train_model.py
+```
+
+### 5. Start the pipeline services
 
 Open separate terminals (with `.venv` activated) and run:
 
@@ -114,11 +132,12 @@ Open separate terminals (with `.venv` activated) and run:
 python validator.py
 python payment_service.py
 python inventory_service.py
+python risk_service.py
 python notification_service.py
 python dlq_monitor.py
 ```
 
-### 5. Publish sample orders
+### 6. Publish sample orders
 
 In another terminal:
 

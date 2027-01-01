@@ -9,13 +9,15 @@ from contextlib import contextmanager
 import json
 from pathlib import Path
 import sqlite3
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from config import (
     INVENTORY_GROUP,
     INVENTORY_RESERVED_TOPIC,
     MAX_PAYMENT_AMOUNT,
+    ORDERS_RISK_SCORED_TOPIC,
     PAYMENT_GROUP,
+    RISK_GROUP,
     STATE_DB_PATH,
 )
 from schemas import evaluate_inventory, evaluate_payment, utc_now_iso
@@ -35,6 +37,12 @@ CREATE TABLE IF NOT EXISTS processed_orders (
     published INTEGER NOT NULL DEFAULT 0 CHECK (published IN (0, 1)),
     processed_at TEXT NOT NULL,
     PRIMARY KEY (service, order_id)
+);
+
+CREATE TABLE IF NOT EXISTS customer_stats (
+    customer_id TEXT PRIMARY KEY,
+    order_count INTEGER NOT NULL DEFAULT 0 CHECK (order_count >= 0),
+    updated_at TEXT NOT NULL
 );
 """
 
@@ -220,6 +228,65 @@ class StateStore:
                 ),
             )
             return target_topic, event, False
+
+    def process_risk_score(
+        self,
+        order: dict[str, Any],
+        score_fn: Callable[[dict[str, Any], int], dict[str, Any]],
+    ) -> tuple[str, dict[str, Any], bool]:
+        """Score an order idempotently while tracking per-customer order velocity."""
+        order_id = order["order_id"]
+        customer_id = order["customer_id"]
+        with self._transaction() as cursor:
+            existing = cursor.execute(
+                """
+                SELECT target_topic, event_json, published
+                FROM processed_orders
+                WHERE service = ? AND order_id = ?
+                """,
+                (RISK_GROUP, order_id),
+            ).fetchone()
+            if existing is not None:
+                return (
+                    str(existing["target_topic"]),
+                    json.loads(existing["event_json"]),
+                    bool(existing["published"]),
+                )
+
+            stats_row = cursor.execute(
+                "SELECT order_count FROM customer_stats WHERE customer_id = ?",
+                (customer_id,),
+            ).fetchone()
+            customer_order_count = int(stats_row["order_count"]) if stats_row is not None else 0
+
+            event = score_fn(order, customer_order_count)
+            scored_at = str(event.get("scored_at") or utc_now_iso())
+
+            cursor.execute(
+                """
+                INSERT INTO customer_stats (customer_id, order_count, updated_at)
+                VALUES (?, 1, ?)
+                ON CONFLICT(customer_id) DO UPDATE SET
+                    order_count = customer_stats.order_count + 1,
+                    updated_at = excluded.updated_at
+                """,
+                (customer_id, scored_at),
+            )
+            cursor.execute(
+                """
+                INSERT INTO processed_orders
+                    (service, order_id, target_topic, event_json, published, processed_at)
+                VALUES (?, ?, ?, ?, 0, ?)
+                """,
+                (
+                    RISK_GROUP,
+                    order_id,
+                    ORDERS_RISK_SCORED_TOPIC,
+                    json.dumps(event, allow_nan=False),
+                    scored_at,
+                ),
+            )
+            return ORDERS_RISK_SCORED_TOPIC, event, False
 
     def mark_published(self, service: str, order_id: str) -> None:
         """Mark a persisted outcome event as successfully published to Kafka."""

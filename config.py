@@ -21,6 +21,7 @@ def _get_positive_float_env(name: str, default: float) -> float:
 
 BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
 STATE_DB_PATH = os.getenv("STATE_DB_PATH", "data/pipeline_state.db")
+RISK_MODEL_PATH = os.getenv("RISK_MODEL_PATH", "models/order_risk_model.joblib")
 MAX_PAYMENT_AMOUNT = _get_positive_float_env("MAX_PAYMENT_AMOUNT", 100.00)
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
@@ -32,6 +33,7 @@ PAYMENTS_COMPLETED_TOPIC = "payments.completed"
 PAYMENTS_FAILED_TOPIC = "payments.failed"
 INVENTORY_RESERVED_TOPIC = "inventory.reserved"
 INVENTORY_REJECTED_TOPIC = "inventory.rejected"
+ORDERS_RISK_SCORED_TOPIC = "orders.risk_scored"
 
 TOPIC_SPECS: list[tuple[str, int, int]] = [
     (ORDERS_TOPIC, 3, 1),
@@ -41,12 +43,14 @@ TOPIC_SPECS: list[tuple[str, int, int]] = [
     (PAYMENTS_FAILED_TOPIC, 1, 1),
     (INVENTORY_RESERVED_TOPIC, 3, 1),
     (INVENTORY_REJECTED_TOPIC, 1, 1),
+    (ORDERS_RISK_SCORED_TOPIC, 3, 1),
 ]
 
 # Consumer groups
 VALIDATOR_GROUP = "order-validator"
 PAYMENT_GROUP = "payment-service"
 INVENTORY_GROUP = "inventory-service"
+RISK_GROUP = "risk-service"
 NOTIFICATION_GROUP = "notification-service"
 DLQ_MONITOR_GROUP = "dlq-monitor"
 
