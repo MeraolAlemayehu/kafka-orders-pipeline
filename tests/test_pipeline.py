@@ -1,11 +1,16 @@
 from pathlib import Path
+from http.server import ThreadingHTTPServer
+import json
 import tempfile
+import threading
 import unittest
+import urllib.request
 
 from config import (
     INVENTORY_GROUP,
     INVENTORY_REJECTED_TOPIC,
     INVENTORY_RESERVED_TOPIC,
+    ORDERS_DLQ_TOPIC,
     ORDERS_RISK_SCORED_TOPIC,
     PAYMENT_GROUP,
     PAYMENTS_COMPLETED_TOPIC,
@@ -14,6 +19,7 @@ from config import (
     deserialize_json_safe,
     serialize_json,
 )
+from dashboard_server import DashboardBackend, make_handler
 from producer import build_sample_orders
 from risk_model import (
     FEATURE_NAMES,
@@ -422,6 +428,73 @@ class TestRiskModel(unittest.TestCase):
                     lambda o, count: score_order(reloaded, o, customer_order_count=count),
                 )
                 self.assertEqual(second_event["customer_order_count"], 1)
+
+
+class TestDashboardServer(unittest.TestCase):
+    def test_dashboard_http_endpoints_and_simulation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "dash.db")
+            model_path = str(Path(tmpdir) / "dash_model.joblib")
+            backend = DashboardBackend(db_path=db_path, model_path=model_path)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(backend))
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+
+            try:
+                base = f"http://127.0.0.1:{port}"
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(f"{base}/") as resp:
+                    self.assertEqual(resp.status, 200)
+                    html = resp.read().decode("utf-8")
+                    self.assertIn("Kafka Orders Pipeline", html)
+
+                # Submit sample batch in simulation mode
+                req = urllib.request.Request(
+                    f"{base}/api/orders/sample-batch",
+                    data=json.dumps({"mode": "simulate"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(req) as resp:
+                    batch_res = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(batch_res["submitted"], 7)
+
+                # Submit raw poison pill
+                poison_req = urllib.request.Request(
+                    f"{base}/api/orders",
+                    data=json.dumps({"mode": "simulate", "raw_payload": "{bad json"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(poison_req) as resp:
+                    poison_res = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(poison_res["outcomes"], [ORDERS_DLQ_TOPIC])
+
+                with opener.open(f"{base}/api/state") as resp:
+                    state = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(state["stats"]["dlq_count"], 3)
+                    self.assertEqual(state["inventory"]["coffee"], 48)
+                    self.assertGreater(state["stats"]["risk_high"], 0)
+
+                # Reset state
+                reset_req = urllib.request.Request(
+                    f"{base}/api/reset",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(reset_req) as resp:
+                    self.assertTrue(json.loads(resp.read().decode("utf-8"))["reset"])
+
+                with opener.open(f"{base}/api/state") as resp:
+                    after_reset = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(after_reset["stats"]["total_events"], 0)
+                    self.assertEqual(after_reset["inventory"]["coffee"], 50)
+            finally:
+                server.shutdown()
+                server.server_close()
+                backend.close()
 
 
 if __name__ == "__main__":

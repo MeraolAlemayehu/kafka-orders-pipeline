@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kafka Orders Pipeline — Control &amp; Test Console</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="bg-glow bg-glow-1" aria-hidden="true"></div>
+  <div class="bg-glow bg-glow-2" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M4 7h6m4 0h6M4 12h16M4 17h10m4 0h2" stroke-linecap="round" />
+            <circle cx="12" cy="7" r="2" />
+            <circle cx="16" cy="17" r="2" />
+          </svg>
+        </div>
+        <div>
+          <h1>Kafka Orders Pipeline</h1>
+          <p class="subtitle">Event-Driven Validation · SQLite Idempotency · IsolationForest ML Risk</p>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <div class="status-pills">
+          <span id="kafka-pill" class="pill pill-muted">
+            <span class="dot"></span>
+            <span id="kafka-status-text">Checking Kafka…</span>
+          </span>
+          <span id="model-pill" class="pill pill-info">
+            <span class="dot"></span>
+            <span id="model-status-text">ML Model: Ready</span>
+          </span>
+        </div>
+
+        <div class="topbar-actions">
+          <select id="execution-mode" class="mode-select" aria-label="Execution mode">
+            <option value="auto">Mode: Auto</option>
+            <option value="simulate">Mode: Local Simulation</option>
+            <option value="kafka">Mode: Kafka Only</option>
+          </select>
+          <button id="btn-sample-batch" class="btn btn-primary" type="button">
+            Run Sample Batch (7)
+          </button>
+          <button id="btn-reset" class="btn btn-ghost" type="button">
+            Reset State
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- KPI Strip -->
+    <section class="kpi-grid" aria-label="Pipeline metrics">
+      <article class="kpi-card">
+        <span class="kpi-label">Payments Approved</span>
+        <strong id="kpi-pay-ok" class="kpi-value text-emerald">0</strong>
+        <span class="kpi-sub">payments.completed</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Payments Declined</span>
+        <strong id="kpi-pay-fail" class="kpi-value text-rose">0</strong>
+        <span class="kpi-sub">over limit ($100)</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Stock Reserved</span>
+        <strong id="kpi-inv-ok" class="kpi-value text-emerald">0</strong>
+        <span class="kpi-sub">inventory.reserved</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Stock Rejected</span>
+        <strong id="kpi-inv-fail" class="kpi-value text-amber">0</strong>
+        <span class="kpi-sub">out of stock</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">ML High Risk</span>
+        <strong id="kpi-risk-high" class="kpi-value text-indigo">0</strong>
+        <span class="kpi-sub">IsolationForest flags</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Dead-Letter Queue</span>
+        <strong id="kpi-dlq" class="kpi-value text-rose">0</strong>
+        <span class="kpi-sub">orders.dlq</span>
+      </article>
+    </section>
+
+    <!-- Main 2-Column Workspace -->
+    <main class="workspace">
+      <!-- Left Column: Order Builder + Inventory -->
+      <div class="col-left">
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>Order Tester</h2>
+              <p class="panel-sub">Submit valid orders, edge cases, or malformed payloads</p>
+            </div>
+            <span id="order-total-badge" class="total-badge">$9.00</span>
+          </div>
+
+          <div class="presets" role="group" aria-label="Quick test presets">
+            <button class="preset-chip" data-preset="normal" type="button">Valid ($9.00)</button>
+            <button class="preset-chip" data-preset="high-value" type="button">Over $100 Limit</button>
+            <button class="preset-chip" data-preset="over-stock" type="button">Over Stock</button>
+            <button class="preset-chip" data-preset="invalid-fields" type="button">Invalid Fields (DLQ)</button>
+            <button class="preset-chip" data-preset="poison-pill" type="button">Poison Pill JSON</button>
+          </div>
+
+          <form id="order-form" class="order-form">
+            <div class="form-row">
+              <label class="field">
+                <span>Order ID</span>
+                <div class="input-with-btn">
+                  <input id="input-order-id" type="text" placeholder="auto-generated" />
+                  <button id="btn-gen-id" class="btn-mini" type="button" title="Generate new ID">New</button>
+                </div>
+              </label>
+
+              <label class="field">
+                <span>Customer ID</span>
+                <input id="input-customer-id" type="text" value="customer-001" placeholder="customer-001" />
+              </label>
+            </div>
+
+            <div class="form-row three-col">
+              <label class="field">
+                <span>Item</span>
+                <select id="input-item">
+                  <option value="coffee">coffee</option>
+                  <option value="tea">tea</option>
+                  <option value="croissant">croissant</option>
+                  <option value="sandwich">sandwich</option>
+                  <option value="muffin">muffin</option>
+                  <option value="__custom__">Custom / Invalid…</option>
+                </select>
+                <input
+                  id="input-custom-item"
+                  class="hidden"
+                  type="text"
+                  placeholder="e.g. spaceship"
+                  value="spaceship"
+                />
+              </label>
+
+              <label class="field">
+                <span>Quantity</span>
+                <input id="input-quantity" type="number" step="1" value="2" />
+              </label>
+
+              <label class="field">
+                <span>Unit Price ($)</span>
+                <input id="input-unit-price" type="number" step="0.25" value="4.50" />
+              </label>
+            </div>
+
+            <div id="poison-box" class="poison-box hidden">
+              <label class="field">
+                <span>Raw Payload Bytes (sent unparsed to test DLQ poison-pill guard)</span>
+                <textarea id="input-raw-payload" rows="2">{not valid json: missing quote</textarea>
+              </label>
+            </div>
+
+            <div class="form-actions">
+              <button id="btn-submit-order" class="btn btn-primary btn-full" type="submit">
+                Submit Order to Pipeline
+              </button>
+            </div>
+          </form>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>SQLite Inventory Catalog</h2>
+              <p class="panel-sub">Persisted in <code>data/pipeline_state.db</code></p>
+            </div>
+            <span class="pill pill-muted">WAL Mode</span>
+          </div>
+          <div id="inventory-list" class="inventory-list"></div>
+        </section>
+      </div>
+
+      <!-- Right Column: Live Event Stream -->
+      <section class="panel panel-stream">
+        <div class="panel-header stream-header">
+          <div>
+            <h2>Pipeline Event Stream</h2>
+            <p class="panel-sub">Live outcomes across payments, inventory, ML risk, and DLQ</p>
+          </div>
+          <div class="filter-tabs" role="tablist" aria-label="Filter events">
+            <button class="tab active" data-filter="all" type="button">All</button>
+            <button class="tab" data-filter="payment" type="button">Payments</button>
+            <button class="tab" data-filter="inventory" type="button">Inventory</button>
+            <button class="tab" data-filter="risk" type="button">ML Risk</button>
+            <button class="tab" data-filter="dlq" type="button">DLQ</button>
+          </div>
+        </div>
+
+        <div id="event-feed" class="event-feed">
+          <div class="empty-state">
+            <p>No events recorded yet.</p>
+            <span>Click <strong>Run Sample Batch (7)</strong> or submit an order on the left to test every branch.</span>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

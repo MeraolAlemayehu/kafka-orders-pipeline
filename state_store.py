@@ -311,3 +311,18 @@ class StateStore:
             (service,),
         ).fetchone()
         return int(row["count"])
+
+    def reset_state(self, initial_stock: dict[str, int]) -> None:
+        """Reset inventory to initial_stock and clear processed orders and customer stats."""
+        now = utc_now_iso()
+        with self._transaction() as cursor:
+            cursor.execute("DELETE FROM processed_orders")
+            cursor.execute("DELETE FROM customer_stats")
+            cursor.execute("DELETE FROM inventory")
+            cursor.executemany(
+                """
+                INSERT INTO inventory (item, quantity, updated_at)
+                VALUES (?, ?, ?)
+                """,
+                [(item, int(qty), now) for item, qty in initial_stock.items()],
+            )

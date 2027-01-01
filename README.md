@@ -63,6 +63,8 @@ flowchart LR
 | `payment_service.py` | Persists and approves/declines payments against `MAX_PAYMENT_AMOUNT` (default `$100.00`) |
 | `inventory_service.py` | Atomically reserves or rejects stock from the SQLite inventory catalog |
 | `risk_service.py` | Scores validated orders in real time with the `IsolationForest` model → `orders.risk_scored` |
+| `dashboard_server.py` | Stdlib HTTP server + API for the web test console (`frontend/`) |
+| `frontend/` | HTML, CSS, and vanilla JS control console to test orders, inventory, ML risk, and DLQ |
 | `notification_service.py` | Aggregates all 5 outcome topics into unified status updates |
 | `dlq_monitor.py` | Logs dead-lettered events and failure metadata from `orders.dlq` |
 | `consumer.py` | Lightweight raw inspector for the `orders` topic |
@@ -99,6 +101,8 @@ Kafka listens on `localhost:9092`. Available environment overrides:
 | `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | Kafka broker address |
 | `STATE_DB_PATH` | `data/pipeline_state.db` | SQLite file shared by payment, inventory, and risk services |
 | `RISK_MODEL_PATH` | `models/order_risk_model.joblib` | Trained `scikit-learn` anomaly model artifact path |
+| `DASHBOARD_HOST` | `127.0.0.1` | Web dashboard bind host |
+| `DASHBOARD_PORT` | `8090` | Web dashboard HTTP port |
 | `MAX_PAYMENT_AMOUNT` | `100.00` | Payment approval threshold (must be positive and finite) |
 | `LOG_LEVEL` | `INFO` | Console log level (`DEBUG`, `INFO`, `WARNING`, etc.) |
 
@@ -124,26 +128,34 @@ python setup_topics.py
 python train_model.py
 ```
 
-### 5. Start the pipeline services
+### 6. Run the Web Dashboard (One Command)
+
+```bash
+python run.py
+```
+
+Then open **`http://127.0.0.1:8090`** in your browser:
+- If Kafka is running (`docker compose up -d`), `run.py` automatically creates topics and starts all pipeline services + the dashboard in one terminal.
+- If Kafka is **not** running, `run.py` starts the dashboard in **Local Simulation Mode** so you can still test every order flow, SQLite inventory, ML risk scoring, and DLQ in the UI.
+
+<details>
+<summary>Alternative: run services manually in separate terminals</summary>
 
 Open separate terminals (with `.venv` activated) and run:
 
 ```bash
+python setup_topics.py
 python validator.py
 python payment_service.py
 python inventory_service.py
 python risk_service.py
 python notification_service.py
 python dlq_monitor.py
+python dashboard_server.py
 ```
 
-### 6. Publish sample orders
-
-In another terminal:
-
-```bash
-python producer.py
-```
+Then publish sample orders with `python producer.py` or via the dashboard.
+</details>
 
 The sample batch exercises **every** pipeline path:
 - Normal orders (`coffee`, `croissant`, `tea`) → `payments.completed` and `inventory.reserved`

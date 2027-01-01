@@ -24,6 +24,8 @@ STATE_DB_PATH = os.getenv("STATE_DB_PATH", "data/pipeline_state.db")
 RISK_MODEL_PATH = os.getenv("RISK_MODEL_PATH", "models/order_risk_model.joblib")
 MAX_PAYMENT_AMOUNT = _get_positive_float_env("MAX_PAYMENT_AMOUNT", 100.00)
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+DASHBOARD_HOST = os.getenv("DASHBOARD_HOST", "127.0.0.1")
+DASHBOARD_PORT = int(os.getenv("DASHBOARD_PORT", "8090"))
 
 # Topics
 ORDERS_TOPIC = "orders"
@@ -53,6 +55,7 @@ INVENTORY_GROUP = "inventory-service"
 RISK_GROUP = "risk-service"
 NOTIFICATION_GROUP = "notification-service"
 DLQ_MONITOR_GROUP = "dlq-monitor"
+DASHBOARD_GROUP = "dashboard-ui"
 
 
 def configure_logging(service_name: str | None = None) -> logging.Logger:
