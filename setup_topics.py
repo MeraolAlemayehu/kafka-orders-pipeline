@@ -1,10 +1,11 @@
 from kafka.admin import KafkaAdminClient, NewTopic
 from kafka.errors import TopicAlreadyExistsError
 
-from config import BOOTSTRAP_SERVERS, TOPIC_SPECS
+from config import BOOTSTRAP_SERVERS, TOPIC_SPECS, configure_logging
 
 
 def main() -> None:
+    logger = configure_logging("setup-topics")
     admin = KafkaAdminClient(bootstrap_servers=BOOTSTRAP_SERVERS)
     try:
         topics = [
@@ -14,9 +15,13 @@ def main() -> None:
         for topic in topics:
             try:
                 admin.create_topics([topic])
-                print(f"Created topic '{topic.name}' ({topic.num_partitions} partition(s))")
+                logger.info(
+                    "Created topic '%s' (%d partition(s))",
+                    topic.name,
+                    topic.num_partitions,
+                )
             except TopicAlreadyExistsError:
-                print(f"Topic '{topic.name}' already exists")
+                logger.info("Topic '%s' already exists", topic.name)
     finally:
         admin.close()
 

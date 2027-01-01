@@ -1,15 +1,17 @@
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
+import math
 from typing import Any
 
 from config import (
     INVENTORY_REJECTED_TOPIC,
     INVENTORY_RESERVED_TOPIC,
+    MAX_PAYMENT_AMOUNT,
     PAYMENTS_COMPLETED_TOPIC,
     PAYMENTS_FAILED_TOPIC,
 )
 
 CATALOG_ITEMS = {"coffee", "tea", "croissant", "sandwich", "muffin"}
-MAX_PAYMENT_AMOUNT = 100.00
 DEFAULT_INVENTORY: dict[str, int] = {
     "coffee": 50,
     "tea": 40,
@@ -17,6 +19,23 @@ DEFAULT_INVENTORY: dict[str, int] = {
     "sandwich": 15,
     "muffin": 10,
 }
+
+
+def _round_money(value: Decimal | int | float) -> float:
+    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _is_positive_int(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value > 0
+
+
+def _is_positive_finite_number(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+        and value > 0
+    )
 
 
 def utc_now_iso() -> str:
@@ -52,32 +71,69 @@ def validate_order(payload: Any) -> tuple[dict[str, Any] | None, list[str]]:
         )
 
     quantity = payload.get("quantity")
-    if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
+    if not _is_positive_int(quantity):
         errors.append(f"quantity must be a positive integer, got {quantity!r}")
 
     unit_price = payload.get("unit_price")
-    if (
-        isinstance(unit_price, bool)
-        or not isinstance(unit_price, (int, float))
-        or unit_price <= 0
-    ):
-        errors.append(f"unit_price must be a positive number, got {unit_price!r}")
+    if not _is_positive_finite_number(unit_price):
+        errors.append(f"unit_price must be a positive finite number, got {unit_price!r}")
 
     if errors:
         return None, errors
 
-    total_amount = round(quantity * float(unit_price), 2)
+    unit_price_decimal = Decimal(str(unit_price)).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+    total_amount = _round_money(unit_price_decimal * quantity)
     enriched = {
         "order_id": order_id.strip(),
         "customer_id": customer_id.strip(),
         "item": item,
         "quantity": quantity,
-        "unit_price": round(float(unit_price), 2),
+        "unit_price": float(unit_price_decimal),
         "total_amount": total_amount,
         "created_at": payload.get("created_at") or utc_now_iso(),
         "validated_at": utc_now_iso(),
     }
     return enriched, []
+
+
+def validate_payment_order(payload: Any) -> list[str]:
+    """Validate the fields required by the payment service on `orders.validated`."""
+    if not isinstance(payload, dict):
+        return [f"Order payload must be a JSON object, got {type(payload).__name__}"]
+    if "__decode_error__" in payload:
+        return [f"Malformed JSON payload: {payload['__decode_error__']}"]
+
+    errors: list[str] = []
+    if not isinstance(payload.get("order_id"), str) or not payload["order_id"].strip():
+        errors.append("order_id must be a non-empty string")
+    if not isinstance(payload.get("customer_id"), str) or not payload["customer_id"].strip():
+        errors.append("customer_id must be a non-empty string")
+    if not _is_positive_finite_number(payload.get("total_amount")):
+        errors.append(
+            f"total_amount must be a positive finite number, got {payload.get('total_amount')!r}"
+        )
+    return errors
+
+
+def validate_inventory_order(payload: Any) -> list[str]:
+    """Validate the fields required by the inventory service on `orders.validated`."""
+    if not isinstance(payload, dict):
+        return [f"Order payload must be a JSON object, got {type(payload).__name__}"]
+    if "__decode_error__" in payload:
+        return [f"Malformed JSON payload: {payload['__decode_error__']}"]
+
+    errors: list[str] = []
+    if not isinstance(payload.get("order_id"), str) or not payload["order_id"].strip():
+        errors.append("order_id must be a non-empty string")
+    if not isinstance(payload.get("customer_id"), str) or not payload["customer_id"].strip():
+        errors.append("customer_id must be a non-empty string")
+    if not isinstance(payload.get("item"), str) or not payload["item"].strip():
+        errors.append(f"item must be a non-empty string, got {payload.get('item')!r}")
+    if not _is_positive_int(payload.get("quantity")):
+        errors.append(f"quantity must be a positive integer, got {payload.get('quantity')!r}")
+    return errors
 
 
 def build_dlq_event(
@@ -165,8 +221,11 @@ def evaluate_inventory(
     )
 
 
-def format_notification(topic: str, event: dict[str, Any]) -> str:
+def format_notification(topic: str, event: Any) -> str:
     """Format an outcome event from payment or inventory into a readable message."""
+    if not isinstance(event, dict):
+        return f"[{topic}] {event}"
+
     order_id = event.get("order_id", "unknown")
     customer_id = event.get("customer_id", "unknown")
 

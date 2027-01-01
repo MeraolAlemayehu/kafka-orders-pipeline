@@ -1,7 +1,7 @@
 import time
 import uuid
 
-from config import ORDERS_TOPIC, build_producer
+from config import ORDERS_TOPIC, build_producer, configure_logging
 from schemas import utc_now_iso
 
 
@@ -70,15 +70,21 @@ def build_sample_orders() -> list[dict]:
 
 
 def main() -> None:
-    producer = build_producer()
+    logger = configure_logging("producer")
+    producer = build_producer(client_id="order-producer")
     try:
         for order in build_sample_orders():
             key = order.get("customer_id")
             metadata = producer.send(ORDERS_TOPIC, key=key, value=order).get(timeout=10)
-            print(
-                f"Sent order={order['order_id']} key={key} "
-                f"item={order.get('item')} qty={order.get('quantity')} "
-                f"-> {metadata.topic}[{metadata.partition}]@{metadata.offset}"
+            logger.info(
+                "Sent order=%s key=%s item=%s qty=%s -> %s[%d]@%d",
+                order["order_id"],
+                key,
+                order.get("item"),
+                order.get("quantity"),
+                metadata.topic,
+                metadata.partition,
+                metadata.offset,
             )
             time.sleep(0.3)
     finally:

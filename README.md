@@ -20,6 +20,8 @@ flowchart LR
     V -- "valid + enriched" --> OV[("orders.validated (3 partitions)")]
     OV --> PAY["payment_service.py"]
     OV --> INV["inventory_service.py"]
+    PAY -. "idempotency" .- DB[("SQLite state store\n(data/pipeline_state.db)")]
+    INV -. "stock + idempotency" .- DB
     PAY -- "up to $100" --> PC[("payments.completed")]
     PAY -- "over $100" --> PF[("payments.failed")]
     INV -- "in stock" --> IR[("inventory.reserved")]
@@ -35,8 +37,9 @@ flowchart LR
 - **Keyed Partitioning** — Messages are keyed by `customer_id`, ensuring all events for the same customer preserve ordering on the same partition.
 - **Consumer Group Fan-Out** — `payment_service.py` and `inventory_service.py` consume `orders.validated` independently using separate consumer groups, processing payments and stock reservations in parallel.
 - **Manual Offset Commits (At-Least-Once Delivery)** — Transform and decision services set `enable_auto_commit=False` and commit offsets only after downstream writes succeed.
-- **Consumer-Side Idempotency** — Payment and inventory services track processed `order_id`s so replayed messages do not double-charge or double-decrement stock.
-- **Dead-Letter Queue (DLQ) & Poison-Pill Handling** — A safe JSON deserializer captures malformed payloads instead of crashing consumers; invalid events are published to `orders.dlq` with validation errors plus source topic/partition/offset metadata.
+- **Durable Consumer-Side Idempotency & Inventory State** — `payment_service.py` and `inventory_service.py` persist processed `order_id`s, outcome events, and stock levels in SQLite (`state_store.py`) using WAL mode and `BEGIN IMMEDIATE` transactions. Outcomes are written with `published=0` atomically alongside stock updates and marked `published=1` only after Kafka acknowledges the publish, preventing both double-decrements and dropped events across restarts.
+- **Dead-Letter Queue (DLQ) & Poison-Pill Handling** — A safe JSON deserializer captures malformed payloads instead of crashing consumers; invalid events (including `NaN`/`Infinity` prices and malformed records on `orders.validated`) are published to `orders.dlq` with validation errors plus source topic/partition/offset metadata.
+- **Exact Money Math & Graceful Shutdown** — Order totals use `Decimal` rounding (`ROUND_HALF_UP`), services log in a consistent timestamped format via stdlib `logging`, and all pipeline consumers handle `SIGINT`/`SIGTERM` cleanly between messages.
 - **Decoupled Domain Logic** — All validation, pricing, payment, inventory, and notification logic lives in pure functions inside `schemas.py`, making it fast and deterministic to test without a running broker.
 
 ## Project Structure
@@ -44,17 +47,18 @@ flowchart LR
 | File | Description |
 | --- | --- |
 | `docker-compose.yml` | Single-node Apache Kafka 4.1.1 broker in KRaft mode |
-| `config.py` | Topic specs, consumer groups, safe JSON codecs, and Kafka client builders |
-| `schemas.py` | Pure validation, enrichment, DLQ, payment, inventory, and notification logic |
+| `config.py` | Topic specs, consumer groups, env-based settings, safe JSON codecs, logging, signal handling, and Kafka client builders |
+| `schemas.py` | Pure validation (including downstream order checks), `Decimal` pricing, DLQ, payment, inventory, and notification logic |
+| `state_store.py` | Zero-dependency SQLite store (WAL mode) for durable inventory stock and atomic idempotent outcome tracking |
 | `setup_topics.py` | Idempotently creates all 7 Kafka topics via `KafkaAdminClient` |
 | `producer.py` | Publishes a sample batch triggering every branch of the pipeline |
 | `validator.py` | Validates and enriches `orders` → `orders.validated` or `orders.dlq` |
-| `payment_service.py` | Approves or declines payments against a `$100.00` limit |
-| `inventory_service.py` | Reserves or rejects item quantities from an in-memory stock catalog |
+| `payment_service.py` | Persists and approves/declines payments against `MAX_PAYMENT_AMOUNT` (default `$100.00`) |
+| `inventory_service.py` | Atomically reserves or rejects stock from the SQLite inventory catalog |
 | `notification_service.py` | Aggregates all 4 outcome topics into unified status updates |
 | `dlq_monitor.py` | Logs dead-lettered events and failure metadata from `orders.dlq` |
 | `consumer.py` | Lightweight raw inspector for the `orders` topic |
-| `tests/test_pipeline.py` | Unit tests covering validation, codecs, DLQ, payments, inventory, and end-to-end sample outcomes |
+| `tests/test_pipeline.py` | Unit tests covering validation, codecs, DLQ, payments, inventory, SQLite persistence/replay safety, and end-to-end sample outcomes |
 | `.github/workflows/ci.yml` | GitHub Actions workflow running syntax checks and unit tests on Python 3.12 & 3.13 |
 
 ## Topics
@@ -79,7 +83,14 @@ Requires Docker with the Compose plugin:
 docker compose up -d
 ```
 
-Kafka listens on `localhost:9092`. Override with the `KAFKA_BOOTSTRAP_SERVERS` environment variable if needed.
+Kafka listens on `localhost:9092`. Available environment overrides:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | Kafka broker address |
+| `STATE_DB_PATH` | `data/pipeline_state.db` | SQLite file shared by payment & inventory services |
+| `MAX_PAYMENT_AMOUNT` | `100.00` | Payment approval threshold (must be positive and finite) |
+| `LOG_LEVEL` | `INFO` | Console log level (`DEBUG`, `INFO`, `WARNING`, etc.) |
 
 ### 2. Set up Python environment
 
@@ -121,11 +132,13 @@ The sample batch exercises **every** pipeline path:
 - Over-stock order (`15x muffin`, `10` available) → `inventory.rejected`
 - Two invalid orders (unknown item / negative quantity, missing `customer_id` / zero price) → `orders.dlq`
 
-Stop services with `Ctrl+C`, and stop Kafka with:
+Stop services with `Ctrl+C` (or `SIGTERM`), and stop Kafka with:
 
 ```bash
 docker compose down
 ```
+
+Inventory levels and processed `order_id`s persist across service restarts in `data/pipeline_state.db`. To reset local state back to the initial catalog stock, stop the payment and inventory services and remove `data/`.
 
 ## Running Tests (No Broker Required)
 
@@ -135,8 +148,8 @@ python -m unittest discover -s tests -v
 
 ## Roadmap / Future Enhancements
 
-- Persist inventory stock and processed `order_id`s in PostgreSQL or SQLite instead of memory
 - Add a retry topic with exponential backoff for transient payment failures
+- Add an outbox relay / Postgres backend for multi-host deployments
 - Enforce Avro/JSON Schema contracts with a Schema Registry
 - Add a FastAPI ingestion endpoint and Prometheus metrics
 

@@ -1,8 +1,12 @@
+from pathlib import Path
+import tempfile
 import unittest
 
 from config import (
+    INVENTORY_GROUP,
     INVENTORY_REJECTED_TOPIC,
     INVENTORY_RESERVED_TOPIC,
+    PAYMENT_GROUP,
     PAYMENTS_COMPLETED_TOPIC,
     PAYMENTS_FAILED_TOPIC,
     deserialize_json_safe,
@@ -10,12 +14,16 @@ from config import (
 )
 from producer import build_sample_orders
 from schemas import (
+    DEFAULT_INVENTORY,
     build_dlq_event,
     evaluate_inventory,
     evaluate_payment,
     format_notification,
+    validate_inventory_order,
     validate_order,
+    validate_payment_order,
 )
+from state_store import StateStore
 
 
 class TestPipelineSchemas(unittest.TestCase):
@@ -34,6 +42,19 @@ class TestPipelineSchemas(unittest.TestCase):
         self.assertEqual(enriched["total_amount"], 13.5)
         self.assertIn("validated_at", enriched)
 
+    def test_decimal_money_calculation_precision(self) -> None:
+        raw = {
+            "order_id": "ord-dec",
+            "customer_id": "customer-001",
+            "item": "coffee",
+            "quantity": 3,
+            "unit_price": 0.1,
+        }
+        enriched, errors = validate_order(raw)
+        self.assertEqual(errors, [])
+        assert enriched is not None
+        self.assertEqual(enriched["total_amount"], 0.3)
+
     def test_invalid_order_collects_all_errors(self) -> None:
         raw = {
             "order_id": "",
@@ -46,17 +67,29 @@ class TestPipelineSchemas(unittest.TestCase):
         self.assertIsNone(enriched)
         self.assertEqual(len(errors), 5)
 
-    def test_boolean_quantity_and_price_rejected(self) -> None:
-        raw = {
-            "order_id": "ord-bool",
-            "customer_id": "customer-001",
-            "item": "tea",
-            "quantity": True,
-            "unit_price": True,
-        }
-        enriched, errors = validate_order(raw)
-        self.assertIsNone(enriched)
-        self.assertEqual(len(errors), 2)
+    def test_boolean_and_non_finite_values_rejected(self) -> None:
+        for bad_price in (True, float("nan"), float("inf"), float("-inf")):
+            raw = {
+                "order_id": "ord-bad",
+                "customer_id": "customer-001",
+                "item": "tea",
+                "quantity": 1,
+                "unit_price": bad_price,
+            }
+            enriched, errors = validate_order(raw)
+            self.assertIsNone(enriched)
+            self.assertEqual(len(errors), 1, f"Expected error for unit_price={bad_price!r}")
+
+        with self.assertRaises(ValueError):
+            serialize_json({"bad": float("nan")})
+
+    def test_downstream_order_validators_reject_poison_pills(self) -> None:
+        bad_payload = deserialize_json_safe(b"{not valid json")
+        self.assertTrue(validate_payment_order(bad_payload)[0].startswith("Malformed JSON"))
+        self.assertTrue(validate_inventory_order(bad_payload)[0].startswith("Malformed JSON"))
+        self.assertTrue(validate_payment_order(["not", "a", "dict"]))
+        self.assertTrue(validate_inventory_order({"order_id": "ord-1", "customer_id": "c-1"}))
+        self.assertEqual(format_notification(PAYMENTS_COMPLETED_TOPIC, "raw"), f"[{PAYMENTS_COMPLETED_TOPIC}] raw")
 
     def test_malformed_json_deserializer_and_dlq(self) -> None:
         decoded = deserialize_json_safe(b"{not valid json")
@@ -104,7 +137,7 @@ class TestPipelineSchemas(unittest.TestCase):
         self.assertEqual(stock["coffee"], 2)
 
     def test_sample_batch_covers_all_pipeline_outcomes(self) -> None:
-        stock = {"coffee": 50, "tea": 40, "croissant": 20, "sandwich": 15, "muffin": 10}
+        stock = dict(DEFAULT_INVENTORY)
         outcomes: set[str] = set()
         for raw in build_sample_orders():
             roundtripped = deserialize_json_safe(serialize_json(raw))
@@ -130,6 +163,153 @@ class TestPipelineSchemas(unittest.TestCase):
                 INVENTORY_REJECTED_TOPIC,
             },
         )
+
+
+class TestStateStore(unittest.TestCase):
+    def test_inventory_persists_across_reopen_without_reseeding_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "nested" / "pipeline_state.db"
+
+            with StateStore(db_path) as store:
+                store.seed_inventory({"coffee": 5, "tea": 3})
+                topic, event, is_dup = store.process_inventory(
+                    {
+                        "order_id": "ord-1",
+                        "customer_id": "c-1",
+                        "item": "coffee",
+                        "quantity": 2,
+                    }
+                )
+                self.assertEqual(topic, INVENTORY_RESERVED_TOPIC)
+                self.assertEqual(event["remaining"], 3)
+                self.assertFalse(is_dup)
+                store.mark_published(INVENTORY_GROUP, "ord-1")
+
+            with StateStore(db_path) as reopened:
+                reopened.seed_inventory({"coffee": 50, "tea": 40, "muffin": 10})
+                self.assertEqual(
+                    reopened.get_inventory(),
+                    {"coffee": 3, "muffin": 10, "tea": 3},
+                )
+
+    def test_unpublished_outcome_replays_safely_without_double_decrement(self) -> None:
+        with StateStore(":memory:") as store:
+            store.seed_inventory({"coffee": 5})
+            order = {
+                "order_id": "ord-crash",
+                "customer_id": "c-1",
+                "item": "coffee",
+                "quantity": 3,
+            }
+            first_topic, first_event, first_dup = store.process_inventory(order)
+            self.assertEqual(first_topic, INVENTORY_RESERVED_TOPIC)
+            self.assertFalse(first_dup)
+            self.assertEqual(store.get_inventory()["coffee"], 2)
+            self.assertEqual(store.get_pending_count(INVENTORY_GROUP), 1)
+
+            # Simulate crash before mark_published/commit and replay
+            retry_topic, retry_event, retry_dup = store.process_inventory(order)
+            self.assertEqual(retry_topic, first_topic)
+            self.assertEqual(retry_event, first_event)
+            self.assertFalse(retry_dup)
+            self.assertEqual(store.get_inventory()["coffee"], 2)
+
+            store.mark_published(INVENTORY_GROUP, "ord-crash")
+            self.assertEqual(store.get_pending_count(INVENTORY_GROUP), 0)
+
+            dup_topic, dup_event, is_dup = store.process_inventory(order)
+            self.assertEqual(dup_topic, first_topic)
+            self.assertEqual(dup_event, first_event)
+            self.assertTrue(is_dup)
+            self.assertEqual(store.get_inventory()["coffee"], 2)
+
+    def test_rejection_and_unknown_item_leave_stock_unchanged(self) -> None:
+        with StateStore(":memory:") as store:
+            store.seed_inventory({"muffin": 2})
+
+            topic, event, is_dup = store.process_inventory(
+                {"order_id": "ord-over", "customer_id": "c-1", "item": "muffin", "quantity": 5}
+            )
+            self.assertEqual(topic, INVENTORY_REJECTED_TOPIC)
+            self.assertEqual(event["available"], 2)
+            self.assertFalse(is_dup)
+            self.assertEqual(store.get_inventory()["muffin"], 2)
+
+            unknown_topic, unknown_event, _ = store.process_inventory(
+                {"order_id": "ord-unk", "customer_id": "c-1", "item": "donut", "quantity": 1}
+            )
+            self.assertEqual(unknown_topic, INVENTORY_REJECTED_TOPIC)
+            self.assertEqual(unknown_event["available"], 0)
+
+    def test_payment_and_inventory_share_db_independently(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "shared.db"
+            order = {
+                "order_id": "ord-shared",
+                "customer_id": "c-1",
+                "item": "tea",
+                "quantity": 2,
+                "total_amount": 7.00,
+            }
+            with StateStore(db_path) as pay_store, StateStore(db_path) as inv_store:
+                inv_store.seed_inventory({"tea": 10})
+
+                pay_topic, pay_event, pay_dup = pay_store.process_payment(order)
+                self.assertEqual(pay_topic, PAYMENTS_COMPLETED_TOPIC)
+                self.assertEqual(pay_event["status"], "completed")
+                self.assertFalse(pay_dup)
+                pay_store.mark_published(PAYMENT_GROUP, "ord-shared")
+
+                # Same order_id is still new to inventory-service
+                inv_topic, inv_event, inv_dup = inv_store.process_inventory(order)
+                self.assertEqual(inv_topic, INVENTORY_RESERVED_TOPIC)
+                self.assertEqual(inv_event["remaining"], 8)
+                self.assertFalse(inv_dup)
+                inv_store.mark_published(INVENTORY_GROUP, "ord-shared")
+
+                # Replaying payment returns duplicate; inventory stays at 8
+                _, _, pay_dup_again = pay_store.process_payment(order)
+                self.assertTrue(pay_dup_again)
+                self.assertEqual(inv_store.get_inventory()["tea"], 8)
+
+    def test_sample_batch_persisted_end_to_end(self) -> None:
+        with StateStore(":memory:") as store:
+            store.seed_inventory(DEFAULT_INVENTORY)
+            outcomes: set[str] = set()
+            for raw in build_sample_orders():
+                enriched, errors = validate_order(deserialize_json_safe(serialize_json(raw)))
+                if errors:
+                    outcomes.add("orders.dlq")
+                    continue
+                assert enriched is not None
+                pay_topic, _, pay_dup = store.process_payment(enriched)
+                self.assertFalse(pay_dup)
+                store.mark_published(PAYMENT_GROUP, enriched["order_id"])
+
+                inv_topic, _, inv_dup = store.process_inventory(enriched)
+                self.assertFalse(inv_dup)
+                store.mark_published(INVENTORY_GROUP, enriched["order_id"])
+
+                outcomes.add(pay_topic)
+                outcomes.add(inv_topic)
+
+            self.assertEqual(
+                outcomes,
+                {
+                    "orders.dlq",
+                    PAYMENTS_COMPLETED_TOPIC,
+                    PAYMENTS_FAILED_TOPIC,
+                    INVENTORY_RESERVED_TOPIC,
+                    INVENTORY_REJECTED_TOPIC,
+                },
+            )
+            self.assertEqual(store.get_pending_count(PAYMENT_GROUP), 0)
+            self.assertEqual(store.get_pending_count(INVENTORY_GROUP), 0)
+            self.assertEqual(store.get_inventory()["coffee"], 48)
+            self.assertEqual(store.get_inventory()["croissant"], 17)
+            self.assertEqual(store.get_inventory()["sandwich"], 3)
+            self.assertEqual(store.get_inventory()["tea"], 39)
+            self.assertEqual(store.get_inventory()["muffin"], 10)
 
 
 if __name__ == "__main__":

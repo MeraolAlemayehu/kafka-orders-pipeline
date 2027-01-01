@@ -24,3 +24,9 @@ Thumbs.db
 .coverage
 htmlcov/
 .pytest_cache/
+
+# Local SQLite pipeline state
+data/
+*.db
+*.db-wal
+*.db-shm
