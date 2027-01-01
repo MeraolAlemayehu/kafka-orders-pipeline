@@ -1,0 +1,136 @@
+import unittest
+
+from config import (
+    INVENTORY_REJECTED_TOPIC,
+    INVENTORY_RESERVED_TOPIC,
+    PAYMENTS_COMPLETED_TOPIC,
+    PAYMENTS_FAILED_TOPIC,
+    deserialize_json_safe,
+    serialize_json,
+)
+from producer import build_sample_orders
+from schemas import (
+    build_dlq_event,
+    evaluate_inventory,
+    evaluate_payment,
+    format_notification,
+    validate_order,
+)
+
+
+class TestPipelineSchemas(unittest.TestCase):
+    def test_valid_order_enrichment(self) -> None:
+        raw = {
+            "order_id": "ord-123",
+            "customer_id": "customer-001",
+            "item": "coffee",
+            "quantity": 3,
+            "unit_price": 4.5,
+        }
+        enriched, errors = validate_order(raw)
+        self.assertEqual(errors, [])
+        self.assertIsNotNone(enriched)
+        assert enriched is not None
+        self.assertEqual(enriched["total_amount"], 13.5)
+        self.assertIn("validated_at", enriched)
+
+    def test_invalid_order_collects_all_errors(self) -> None:
+        raw = {
+            "order_id": "",
+            "customer_id": "   ",
+            "item": "rocket",
+            "quantity": -1,
+            "unit_price": 0,
+        }
+        enriched, errors = validate_order(raw)
+        self.assertIsNone(enriched)
+        self.assertEqual(len(errors), 5)
+
+    def test_boolean_quantity_and_price_rejected(self) -> None:
+        raw = {
+            "order_id": "ord-bool",
+            "customer_id": "customer-001",
+            "item": "tea",
+            "quantity": True,
+            "unit_price": True,
+        }
+        enriched, errors = validate_order(raw)
+        self.assertIsNone(enriched)
+        self.assertEqual(len(errors), 2)
+
+    def test_malformed_json_deserializer_and_dlq(self) -> None:
+        decoded = deserialize_json_safe(b"{not valid json")
+        enriched, errors = validate_order(decoded)
+        self.assertIsNone(enriched)
+        self.assertTrue(errors[0].startswith("Malformed JSON payload"))
+
+        dlq = build_dlq_event(decoded, errors, "orders", 1, 42)
+        self.assertEqual(dlq["source_topic"], "orders")
+        self.assertEqual(dlq["source_partition"], 1)
+        self.assertEqual(dlq["source_offset"], 42)
+        self.assertEqual(dlq["errors"], errors)
+
+    def test_payment_approval_and_decline(self) -> None:
+        ok_topic, ok_event = evaluate_payment(
+            {"order_id": "ord-1", "customer_id": "c-1", "total_amount": 25.00}
+        )
+        self.assertEqual(ok_topic, PAYMENTS_COMPLETED_TOPIC)
+        self.assertEqual(ok_event["status"], "completed")
+
+        fail_topic, fail_event = evaluate_payment(
+            {"order_id": "ord-2", "customer_id": "c-2", "total_amount": 150.00},
+            max_amount=100.00,
+        )
+        self.assertEqual(fail_topic, PAYMENTS_FAILED_TOPIC)
+        self.assertEqual(fail_event["status"], "failed")
+        self.assertIn("exceeds limit", fail_event["reason"])
+
+    def test_inventory_reservation_and_rejection(self) -> None:
+        stock = {"coffee": 5}
+        ok_topic, ok_event = evaluate_inventory(
+            {"order_id": "ord-1", "customer_id": "c-1", "item": "coffee", "quantity": 3},
+            stock,
+        )
+        self.assertEqual(ok_topic, INVENTORY_RESERVED_TOPIC)
+        self.assertEqual(ok_event["remaining"], 2)
+        self.assertEqual(stock["coffee"], 2)
+
+        reject_topic, reject_event = evaluate_inventory(
+            {"order_id": "ord-2", "customer_id": "c-2", "item": "coffee", "quantity": 4},
+            stock,
+        )
+        self.assertEqual(reject_topic, INVENTORY_REJECTED_TOPIC)
+        self.assertEqual(reject_event["available"], 2)
+        self.assertEqual(stock["coffee"], 2)
+
+    def test_sample_batch_covers_all_pipeline_outcomes(self) -> None:
+        stock = {"coffee": 50, "tea": 40, "croissant": 20, "sandwich": 15, "muffin": 10}
+        outcomes: set[str] = set()
+        for raw in build_sample_orders():
+            roundtripped = deserialize_json_safe(serialize_json(raw))
+            enriched, errors = validate_order(roundtripped)
+            if errors:
+                outcomes.add("orders.dlq")
+                continue
+            assert enriched is not None
+            pay_topic, pay_event = evaluate_payment(enriched)
+            inv_topic, inv_event = evaluate_inventory(enriched, stock)
+            outcomes.add(pay_topic)
+            outcomes.add(inv_topic)
+            self.assertTrue(format_notification(pay_topic, pay_event))
+            self.assertTrue(format_notification(inv_topic, inv_event))
+
+        self.assertEqual(
+            outcomes,
+            {
+                "orders.dlq",
+                PAYMENTS_COMPLETED_TOPIC,
+                PAYMENTS_FAILED_TOPIC,
+                INVENTORY_RESERVED_TOPIC,
+                INVENTORY_REJECTED_TOPIC,
+            },
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
