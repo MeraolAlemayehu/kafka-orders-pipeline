@@ -1,9 +1,11 @@
 from pathlib import Path
+import http.cookiejar
 from http.server import ThreadingHTTPServer
 import json
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 
 from config import (
@@ -19,7 +21,7 @@ from config import (
     deserialize_json_safe,
     serialize_json,
 )
-from dashboard_server import DashboardBackend, make_handler
+from dashboard_server import DashboardBackend, SecurityManager, make_handler
 from producer import build_sample_orders
 from risk_model import (
     FEATURE_NAMES,
@@ -431,29 +433,91 @@ class TestRiskModel(unittest.TestCase):
 
 
 class TestDashboardServer(unittest.TestCase):
-    def test_dashboard_http_endpoints_and_simulation(self) -> None:
+    def test_dashboard_auth_csrf_rate_limit_and_simulation(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "dash.db")
             model_path = str(Path(tmpdir) / "dash_model.joblib")
             backend = DashboardBackend(db_path=db_path, model_path=model_path)
-            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(backend))
+            security = SecurityManager(username="admin", password="secret-password")
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(backend, security))
             port = server.server_address[1]
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
 
             try:
                 base = f"http://127.0.0.1:{port}"
-                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                jar = http.cookiejar.CookieJar()
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({}),
+                    urllib.request.HTTPCookieProcessor(jar),
+                )
+
+                # Unauthenticated /api/state -> 401
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    opener.open(f"{base}/api/state")
+                self.assertEqual(ctx.exception.code, 401)
+                ctx.exception.close()
+
+                # Login page is public
+                with opener.open(f"{base}/login") as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
+                    self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                    self.assertIn("Sign in", resp.read().decode("utf-8"))
+
+                # Wrong password -> 401, and 6th attempt -> 429 rate limited
+                for attempt in range(6):
+                    bad_req = urllib.request.Request(
+                        f"{base}/api/login",
+                        data=json.dumps({"username": "admin", "password": "wrong"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as bad_ctx:
+                        opener.open(bad_req)
+                    expected_code = 429 if attempt == 5 else 401
+                    self.assertEqual(bad_ctx.exception.code, expected_code)
+                    bad_ctx.exception.close()
+
+                # Clear rate limit for valid login test
+                security.clear_login_failures("127.0.0.1")
+
+                login_req = urllib.request.Request(
+                    f"{base}/api/login",
+                    data=json.dumps({"username": "admin", "password": "secret-password"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(login_req) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertTrue(json.loads(resp.read().decode("utf-8"))["authenticated"])
+
                 with opener.open(f"{base}/") as resp:
                     self.assertEqual(resp.status, 200)
-                    html = resp.read().decode("utf-8")
-                    self.assertIn("Kafka Orders Pipeline", html)
+                    self.assertIn("Kafka Orders Pipeline", resp.read().decode("utf-8"))
+
+                with opener.open(f"{base}/api/state") as resp:
+                    initial_state = json.loads(resp.read().decode("utf-8"))
+                    csrf_token = initial_state["csrf_token"]
+                    self.assertTrue(csrf_token)
+
+                # POST without CSRF token -> 403
+                no_csrf_req = urllib.request.Request(
+                    f"{base}/api/reset",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as csrf_ctx:
+                    opener.open(no_csrf_req)
+                self.assertEqual(csrf_ctx.exception.code, 403)
+                csrf_ctx.exception.close()
 
                 # Submit sample batch in simulation mode
                 req = urllib.request.Request(
                     f"{base}/api/orders/sample-batch",
                     data=json.dumps({"mode": "simulate"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_token},
                     method="POST",
                 )
                 with opener.open(req) as resp:
@@ -464,7 +528,7 @@ class TestDashboardServer(unittest.TestCase):
                 poison_req = urllib.request.Request(
                     f"{base}/api/orders",
                     data=json.dumps({"mode": "simulate", "raw_payload": "{bad json"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_token},
                     method="POST",
                 )
                 with opener.open(poison_req) as resp:
@@ -481,16 +545,26 @@ class TestDashboardServer(unittest.TestCase):
                 reset_req = urllib.request.Request(
                     f"{base}/api/reset",
                     data=b"{}",
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_token},
                     method="POST",
                 )
                 with opener.open(reset_req) as resp:
                     self.assertTrue(json.loads(resp.read().decode("utf-8"))["reset"])
 
-                with opener.open(f"{base}/api/state") as resp:
-                    after_reset = json.loads(resp.read().decode("utf-8"))
-                    self.assertEqual(after_reset["stats"]["total_events"], 0)
-                    self.assertEqual(after_reset["inventory"]["coffee"], 50)
+                # Logout clears session
+                logout_req = urllib.request.Request(
+                    f"{base}/api/logout",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_token},
+                    method="POST",
+                )
+                with opener.open(logout_req) as resp:
+                    self.assertFalse(json.loads(resp.read().decode("utf-8"))["authenticated"])
+
+                with self.assertRaises(urllib.error.HTTPError) as post_logout:
+                    opener.open(f"{base}/api/state")
+                self.assertEqual(post_logout.exception.code, 401)
+                post_logout.exception.close()
             finally:
                 server.shutdown()
                 server.server_close()

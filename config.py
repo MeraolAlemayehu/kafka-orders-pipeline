@@ -26,6 +26,8 @@ MAX_PAYMENT_AMOUNT = _get_positive_float_env("MAX_PAYMENT_AMOUNT", 100.00)
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 DASHBOARD_HOST = os.getenv("DASHBOARD_HOST", "127.0.0.1")
 DASHBOARD_PORT = int(os.getenv("DASHBOARD_PORT", "8090"))
+DASHBOARD_USER = os.getenv("DASHBOARD_USER", "admin")
+DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD", "admin123")
 
 # Topics
 ORDERS_TOPIC = "orders"

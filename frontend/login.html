@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sign In — Kafka Orders Pipeline</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body class="login-body">
+  <div class="bg-glow bg-glow-1" aria-hidden="true"></div>
+  <div class="bg-glow bg-glow-2" aria-hidden="true"></div>
+
+  <main class="login-card">
+    <div class="login-header">
+      <div class="brand-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <rect x="4" y="11" width="16" height="10" rx="2" />
+          <path d="M8 11V7a4 4 0 0 1 8 0v4" stroke-linecap="round" />
+        </svg>
+      </div>
+      <div>
+        <h1>Kafka Orders Pipeline</h1>
+        <p class="subtitle">Sign in to access the live control console</p>
+      </div>
+    </div>
+
+    <div id="login-error" class="login-error hidden" role="alert"></div>
+
+    <form id="login-form" class="order-form">
+      <label class="field">
+        <span>Username</span>
+        <input id="login-username" type="text" autocomplete="username" required autofocus />
+      </label>
+
+      <label class="field">
+        <span>Password</span>
+        <input id="login-password" type="password" autocomplete="current-password" required />
+      </label>
+
+      <button class="btn btn-primary btn-full" type="submit">Sign In</button>
+    </form>
+
+    <p class="login-hint">
+      Protected by HMAC-signed <code>HttpOnly</code> sessions, CSRF tokens, and login rate limiting.
+    </p>
+  </main>
+
+  <script src="/login.js"></script>
+</body>
+</html>

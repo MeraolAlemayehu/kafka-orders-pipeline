@@ -1,6 +1,8 @@
 const state = {
   filter: "all",
   isPoisonMode: false,
+  streaming: false,
+  csrfToken: "",
   latestData: null,
 };
 
@@ -9,8 +11,10 @@ const el = {
   kafkaStatusText: document.getElementById("kafka-status-text"),
   modelStatusText: document.getElementById("model-status-text"),
   executionMode: document.getElementById("execution-mode"),
+  btnStreamToggle: document.getElementById("btn-stream-toggle"),
   btnSampleBatch: document.getElementById("btn-sample-batch"),
   btnReset: document.getElementById("btn-reset"),
+  btnLogout: document.getElementById("btn-logout"),
   orderForm: document.getElementById("order-form"),
   inputOrderId: document.getElementById("input-order-id"),
   inputCustomerId: document.getElementById("input-customer-id"),
@@ -182,6 +186,9 @@ function formatEventCard(entry) {
 
 function renderState(data) {
   state.latestData = data;
+  if (data.csrf_token) {
+    state.csrfToken = data.csrf_token;
+  }
 
   // Status pills
   if (data.kafka_connected) {
@@ -194,6 +201,10 @@ function renderState(data) {
   el.modelStatusText.textContent = data.model_loaded
     ? "IsolationForest: Loaded"
     : "IsolationForest: Missing";
+
+  state.streaming = Boolean(data.streaming);
+  el.btnStreamToggle.classList.toggle("active", state.streaming);
+  el.btnStreamToggle.textContent = state.streaming ? "Stop Live Stream" : "Start Live Stream";
 
   // KPIs
   el.kpiPayOk.textContent = data.stats.payments_completed;
@@ -241,6 +252,10 @@ function renderState(data) {
 async function fetchState() {
   try {
     const res = await fetch("/api/state");
+    if (res.status === 401) {
+      window.location.href = "/login";
+      return;
+    }
     if (!res.ok) return;
     const data = await res.json();
     renderState(data);
@@ -252,9 +267,16 @@ async function fetchState() {
 async function postJson(url, payload) {
   const res = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "X-CSRF-Token": state.csrfToken,
+    },
     body: JSON.stringify(payload),
   });
+  if (res.status === 401) {
+    window.location.href = "/login";
+    throw new Error("Session expired");
+  }
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data.error || "Request failed");
@@ -325,6 +347,22 @@ el.orderForm.addEventListener("submit", async (event) => {
   }
 });
 
+el.btnStreamToggle.addEventListener("click", async () => {
+  try {
+    if (state.streaming) {
+      await postJson("/api/stream/stop", {});
+      showToast("Live random stream stopped");
+    } else {
+      const mode = el.executionMode.value;
+      await postJson("/api/stream/start", { mode, interval_ms: 800 });
+      showToast("Live random byte & order stream started");
+    }
+    await fetchState();
+  } catch (err) {
+    showToast(`Error: ${err.message}`);
+  }
+});
+
 el.btnSampleBatch.addEventListener("click", async () => {
   try {
     const mode = el.executionMode.value;
@@ -346,8 +384,16 @@ el.btnReset.addEventListener("click", async () => {
   }
 });
 
+el.btnLogout.addEventListener("click", async () => {
+  try {
+    await postJson("/api/logout", {});
+  } finally {
+    window.location.href = "/login";
+  }
+});
+
 // Initialize
 el.inputOrderId.value = generateOrderId();
 updateTotalPreview();
 fetchState();
-setInterval(fetchState, 1500);
+setInterval(fetchState, 650);

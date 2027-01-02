@@ -206,6 +206,22 @@ body {
   background: rgba(148, 163, 184, 0.14);
 }
 
+.btn-stream {
+  background: rgba(52, 211, 153, 0.14);
+  border-color: rgba(52, 211, 153, 0.38);
+  color: var(--emerald);
+}
+
+.btn-stream:hover {
+  background: rgba(52, 211, 153, 0.22);
+}
+
+.btn-stream.active {
+  background: rgba(251, 113, 133, 0.16);
+  border-color: rgba(251, 113, 133, 0.42);
+  color: var(--rose);
+}
+
 .btn-full {
   width: 100%;
   padding: 11px 16px;
@@ -642,4 +658,60 @@ body {
   .form-row.three-col {
     grid-template-columns: 1fr;
   }
+}
+
+/* Login Page */
+.login-body {
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+.login-card {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  max-width: 420px;
+  background: rgba(18, 24, 38, 0.92);
+  backdrop-filter: blur(14px);
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  padding: 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+}
+
+.login-header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.login-header h1 {
+  margin: 0;
+  font-size: 1.15rem;
+}
+
+.login-error {
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--rose-bg);
+  border: 1px solid rgba(251, 113, 133, 0.35);
+  color: var(--rose);
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
+.login-hint {
+  margin: 0;
+  font-size: 0.76rem;
+  color: var(--muted);
+  text-align: center;
+}
+
+.login-hint code {
+  font-family: var(--mono);
+  color: var(--cyan);
 }
